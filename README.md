@@ -10,6 +10,34 @@ This repository contains three runnable examples plus equivalent **Rust, Go, and
 2. [`violation/`](violation/) & [`violation_other_checks/`](violation_other_checks/) — **The same Hexagonal service with common production security mistakes, rejected at compile time (`exit 1`)**, with verbatim compiler errors (`E0406`, `E1401`, `E0706`, `E0301`).
 3. [`riverflows/`](riverflows/) & [`comparisons/`](comparisons/) — **4-stage concurrent `Riverflows` pipeline** (`100,000` events / `280,000` bounded-channel hops + `90,000` fail-closed audited PII reveals + deterministic `--seed 42` trace), compared directly against **Rust**, **Go**, and **C11**.
 
+> **New to Caiman?** Read the quick glossary right below, or see **[`GLOSSARY.md`](GLOSSARY.md)** for a full deep dive into how `Riverflows`, capability effects (`Net`, `Disk`, `Suspend`), `Classified[T]`, GC-free ownership, and `caiman.toml` bounded contexts work.
+
+---
+
+## 0. Quick Glossary of Caiman Concepts (Full Details in [`GLOSSARY.md`](GLOSSARY.md))
+
+### Concurrency: What Is a `Riverflow`?
+- **`Riverflow` (`spawn`)**: Caiman's lightweight concurrent execution unit (named after the *Caiman* theme; Caiman retires overloaded terms like *"thread"*, *"fiber"*, and *"task"*). You write normal sequential code (`let ev = recv(ch);`) without `async`/`.await` syntax coloring, and the compiler lowers each riverflow into a compact **C state machine** (`_new` / `_step` / `_drop`) with **no tracing Garbage Collector**. Riverflows multiplex cooperatively per CPU shard in user space (~`13 ns` channel handoff in L1 cache, zero kernel `futex`/mutex calls on fast paths), park on OS `kqueue`/`epoll` only for real I/O, and can be replayed deterministically from a seed (`caiman --seed 42`) producing a verifiable `trace-hash`.
+- **`Channel[T]` (`channel(cap, policy)`)**: Bounded typed queue between riverflows. Unbounded queues do not exist; every channel declares its capacity and overflow policy (`Block` suspends the sender; `Fail` returns `Err(Full)`; `DropOldest` / `DropNewest` shed load explicitly — and audit reveals refuse `Drop*` channels so evidence is never lost).
+
+### Least-Privilege Capability Effects (`with ...`)
+In Caiman, functions do **not** have ambient OS authority. A public function can only perform side effects declared in its `with` clause (and `spawn` propagates `Net`/`Disk`/`Clock` to the caller, so background tasks cannot launder capabilities; violations fail with **`E0301`**):
+
+| Capability | What it allows | If omitted from `pub fn` |
+| :--- | :--- | :--- |
+| *(no `with` clause)* | Pure computation only | Statically guaranteed **zero** I/O, clock, RNG, FFI, channels, or spawning |
+| **`Suspend`** | Cooperatively pausing on `Channel` `send`/`recv`, `yield()`, or timers | Cannot block/yield; `with Suspend` alone still guarantees **zero `Net` and zero `Disk`** |
+| **`Spawn`** | Launching concurrent riverflows (`spawn f(...)`) | Cannot start background tasks |
+| **`Net`** | Network sockets (`tcp_listen`, `tcp_connect`, `tcp_read`, `tcp_write`) | **Compile error `E0301`** on any network access |
+| **`Disk`** | Filesystem access (`file_open_read`, `file_create`, `dir_create`, `disk_write`) | **Compile error `E0301`** on any file/directory access |
+| **`Clock` / `Rand` / `Foreign[Lib]`** | System clocks, host entropy, or audited `[foreign.Lib]` C ABI calls | **Compile error `E0301` / `E1502`** |
+
+### PII, Ownership & Hexagonal Manifest Primitives
+- **`Classified[T]` & `classify(x)`**: Compile-time PII wrapper around `Str` or `Int` **erased at runtime (`0` extra bytes)**. Blocked from `print`/`log` (`E0406`), `disk_write` (`E1002`), and `==`/`+` (`E1401`). Shown masked via `cls_mask_full` (`"****"`) or `cls_mask_last(c, 4)` (`"****3000"`).
+- **`cls_reveal_str(...)`**: **Fail-closed audited unwrap.** Raw unwrap is compiler-locked to `std/classified.cm` (`E1501`). `cls_reveal_str` enqueues a PII-free `RevealEntry` on an audit `Channel` **before** returning plaintext; if the audit channel is full or closed, `0` bytes are released.
+- **`classified_fields` / `opaque` / `aggregates` / `layer` (`caiman.toml`)**: Package-level compiler rules enforcing `Classified[...]` on named DTO fields (`E1401`), unforgeable domain tokens like `ConsentProof` (`E0706`), and strict Hexagonal layer ordering (`E1504`).
+- **`borrow` / `var` / `discard`**: GC-free ownership modes (`borrow T` = read-only lent reference; `var Bytes` = alias-free mutable buffer borrow; `discard expr;` = explicit acknowledgment of an unused return value, tracked by `caiman --audit`).
+
 ---
 
 ## 1. Security, Compliance & Least-Privilege Comparison (`Caiman` vs `Rust` vs `Go` vs `C11`)
