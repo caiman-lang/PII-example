@@ -115,6 +115,7 @@ Caiman achieves deterministic latency and tiny RSS (~2 MB) **without a tracing G
 | **`resource type Name closes Err { ... on_unwind(self) ... }`** | Linear handle (sockets, files, TLS sessions) that **must** be closed or cleaned up via `on_unwind` (`E0107` if forgotten). |
 | **`arena a budget 4096 { ... }`** | Region-based bump allocator with a hard byte ceiling (`budget`). All allocations inside the block free in `O(1)` when the block exits; exceeding the budget fails predictably rather than exhausting host RAM. |
 | **`discard expr;`** | Explicit statement required when intentionally ignoring a non-unit return value (prevents silently ignored errors; recorded by `caiman --audit`). |
+| **`expr?` & `try { ... }`** | **Zero-cost monadic `Result[E, T]` composition** (Caiman's equivalent of Scala's `for { x <- expr } yield ...` over `Either`, without heap `flatMap` closures or boxed `Right` allocations). Unwraps `Ok(v)` or short-circuits immediately on `Err(e)`, compiling down to stack values and a direct C conditional branch. |
 
 ---
 
