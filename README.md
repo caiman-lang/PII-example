@@ -2,7 +2,11 @@
 
 > **Status & Scope (Technical Sneak Preview):** This repository publishes real **Caiman (`.cm`)** application source code, compiler diagnostics, and measured outputs ahead of the open-source toolchain cut (`caiman-lang/caiman`). No compiler or runtime binaries are shipped here yet. Caiman targets **headless backend, financial/enterprise business logic, distributed services, and data/ML pipelines** (UI/DOM is an explicit non-goal).
 
-Most languages treat **PII redaction**, **least-privilege I/O**, and **Hexagonal Architecture** as team conventions enforced by code review, linters, or runtime reflection. **Caiman** moves all three into the type and package system with **zero runtime wrapper overhead** and **no tracing garbage collector** (compiling to native C state machines).
+Most languages treat **PII redaction**, **least-privilege I/O**, and **Hexagonal Architecture** as team conventions enforced by code review, linters, or runtime reflection. **Caiman** is **deterministic by default and explicit by contract**:
+
+- **No tracing Garbage Collector, no hidden exceptions, and no ambient OS authority.**
+- Every source of I/O or external non-determinism (`Net`, `Disk`, `Clock`, `Rand`, `Foreign`), every failure (`Result`, exhaustive `match`), every queue bound & overflow policy (`Block` / `Fail` / `Drop*`), every architectural layer (`layer`, `opaque`), and every sensitive field (`Classified[T]`, `0`-byte runtime wrapper cost) **must be typed and declared in code — otherwise it does not compile**.
+- Functions without `Clock`, `Rand`, `Net`, or `Disk` are **mathematically deterministic bit-for-bit** (including IEEE-754 `Float` via `-ffp-contract=off`), and concurrent **`Riverflows`** replay deterministically step-for-step from a seed (`caiman --seed N`).
 
 This repository contains three runnable examples plus equivalent **Rust, Go, and C11** reference implementations:
 
