@@ -1,0 +1,21 @@
+package = "domain"
+layer = 2
+depends = ["std"]
+shared = ["std"]
+classified_fields = ["email", "iban", "national_id"]
+aggregates = ["SubjectRecord"]
+opaque = ["ConsentProof", "RoleClearance"]
+exposes = [
+    "GdprError",
+    "ConsentScope",
+    "SubjectRecord",
+    "MaskedSubjectView",
+    "ConsentProof",
+    "RoleClearance",
+    "new_subject_record",
+    "subject_id_of",
+    "subject_iban_classified",
+    "subject_email_classified",
+    "project_masked_view",
+    "verify_consent"
+]

@@ -1,0 +1,3 @@
+package = "forged_consent_adapter"
+layer = 5
+depends = ["std", "domain"]

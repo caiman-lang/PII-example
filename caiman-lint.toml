@@ -1,0 +1,7 @@
+max_exposed = 200
+max_pkg_items = 600
+
+[limits]
+max_fn_lines = 60
+max_nesting = 5
+max_params = 7

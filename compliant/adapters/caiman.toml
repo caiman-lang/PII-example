@@ -1,0 +1,15 @@
+package = "adapters"
+layer = 5
+depends = ["std", "domain", "ports"]
+shared = ["std", "domain", "ports"]
+exposes = [
+    "InMemorySubjectVault",
+    "SepaWireAdapter",
+    "HashChainedAuditLedger",
+    "new_in_memory_vault",
+    "new_sepa_wire_adapter",
+    "new_hash_chained_ledger",
+    "new_ledger_buffer",
+    "ledger_byte_size",
+    "tamper_ledger_byte_for_test"
+]

@@ -1,0 +1,4 @@
+package = "app"
+layer = 6
+depends = ["std", "domain", "ports", "application", "adapters"]
+exposes = ["main"]

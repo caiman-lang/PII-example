@@ -1,0 +1,22 @@
+// Hexagonal Layer 6 (VIOLATION — REJECTED AT COMPILE TIME): Composition Root.
+// Running `caiman violation/app/main.cm` refuses to compile and reports every PII sink & unwrap violation.
+import domain.subject;
+import ports.outbound;
+import application.gdpr_service;
+import adapters.infra;
+
+pub fn main() {
+    let vault0 = new_in_memory_vault();
+    let sepa = new_leaky_sepa_adapter();
+
+    let vault1 = onboard_subject(vault0, OnboardCommand {
+        subject_id: 1001,
+        email: classify("alice.lindqvist@example.test"),
+        iban: classify("DE89370400440532013000"),
+        national_id: classify("SE-19900101-0001"),
+        consent_bits: 1,
+    });
+
+    discard lookup_profile_with_accidental_pii_trace(vault1, 1001);
+    discard execute_sepa_payout(vault1, sepa, PayoutRequest { subject_id: 1001, cents: 245000 });
+}

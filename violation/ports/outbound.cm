@@ -1,0 +1,21 @@
+// Hexagonal Layer 3 (Ports): same outbound contracts as `compliant/ports/outbound.cm`.
+import domain.subject;
+
+struct PayoutRequest {
+    subject_id: Int,
+    cents: Int,
+}
+
+trait SubjectVaultPort {
+    fn store_subject(borrow self, rec: SubjectRecord): Self;
+    fn load_subject(borrow self, subject_id: Int): Result[GdprError, SubjectRecord];
+}
+
+trait SepaClearingPort {
+    fn transmit_sepa_transfer(
+        borrow self,
+        rec: borrow SubjectRecord,
+        consent: borrow ConsentProof,
+        req: PayoutRequest
+    ): Result[GdprError, Int];
+}

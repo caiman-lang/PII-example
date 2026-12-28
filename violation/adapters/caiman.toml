@@ -1,0 +1,10 @@
+package = "adapters"
+layer = 5
+depends = ["std", "domain", "ports"]
+shared = ["std", "domain", "ports"]
+exposes = [
+    "InMemorySubjectVault",
+    "LeakySepaWireAdapter",
+    "new_in_memory_vault",
+    "new_leaky_sepa_adapter"
+]

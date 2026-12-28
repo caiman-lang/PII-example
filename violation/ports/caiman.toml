@@ -1,0 +1,9 @@
+package = "ports"
+layer = 3
+depends = ["std", "domain"]
+shared = ["std", "domain"]
+exposes = [
+    "PayoutRequest",
+    "SubjectVaultPort",
+    "SepaClearingPort"
+]

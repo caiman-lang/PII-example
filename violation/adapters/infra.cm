@@ -1,0 +1,47 @@
+// Hexagonal Layer 5 (Adapters — CONTAINS INTENTIONAL PII VIOLATIONS).
+import domain.subject;
+import ports.outbound;
+
+struct InMemorySubjectVault { slot0: Option[SubjectRecord] }
+
+pub fn new_in_memory_vault(): InMemorySubjectVault { InMemorySubjectVault { slot0: None } }
+
+impl SubjectVaultPort for InMemorySubjectVault {
+    fn store_subject(borrow self, rec: SubjectRecord): InMemorySubjectVault {
+        discard self.slot0;
+        InMemorySubjectVault { slot0: Some(rec) }
+    }
+
+    fn load_subject(borrow self, subject_id: Int): Result[GdprError, SubjectRecord] {
+        let s0 = self.slot0;
+        match s0 {
+            Some(r) => if subject_id_of(r) == subject_id { Ok(r) } else { Err(GdprError::SubjectNotFound) },
+            None => Err(GdprError::SubjectNotFound),
+        }
+    }
+}
+
+struct LeakySepaWireAdapter { node_id: Int }
+
+pub fn new_leaky_sepa_adapter(): LeakySepaWireAdapter { LeakySepaWireAdapter { node_id: 1 } }
+
+impl SepaClearingPort for LeakySepaWireAdapter {
+    fn transmit_sepa_transfer(
+        borrow self,
+        rec: borrow SubjectRecord,
+        consent: borrow ConsentProof,
+        req: PayoutRequest
+    ): Result[GdprError, Int] {
+        discard consent;
+        let iban_cls = subject_iban_classified(rec);
+
+        // VIOLATION 3 (E0406): Adapter prints Classified[Str] IBAN directly to stdout during error/wire debugging
+        print("[SEPA-DEBUG] transmitting cents=", req.cents, "to IBAN=", iban_cls);
+
+        // VIOLATION 4 (E1401): Adapter attempts to concatenate Classified[Str] into a raw wire string without audited `cls_reveal_str`
+        let raw_payload = "SEPA_DEST:" + iban_cls;
+        print(len(raw_payload));
+
+        Ok(self.node_id)
+    }
+}

@@ -1,0 +1,47 @@
+// Hexagonal Layer 3: Driven Port Contracts (Dependency Inversion).
+import std.classified;
+import domain.subject;
+
+struct PayoutRequest {
+    subject_id: Int,
+    cents: Int,
+    time_utc: Int,
+}
+
+struct PayoutSettlement {
+    subject_id: Int,
+    cents: Int,
+    iban_masked: Str,
+    iban_wire_len: Int,
+    audit_intent_seq: Int,
+}
+
+struct DsarExport {
+    subject_id: Int,
+    email_verified_len: Int,
+    iban_masked: Str,
+    audit_chain_entries: Int,
+}
+
+trait SubjectVaultPort {
+    fn store_subject(borrow self, rec: SubjectRecord): Self;
+    fn load_subject(borrow self, subject_id: Int): Result[GdprError, SubjectRecord];
+}
+
+trait SepaClearingPort {
+    fn transmit_sepa_transfer(
+        borrow self,
+        rec: borrow SubjectRecord,
+        consent: borrow ConsentProof,
+        clearance: borrow RoleClearance,
+        req: PayoutRequest,
+        audit_ch: Channel[RevealEntry]
+    ): Result[GdprError, PayoutSettlement] with Suspend;
+}
+
+trait AuditLedgerPort {
+    fn append_intent(borrow self, seg: var Bytes, actor_id: Int, subject_id: Int, reason: Int, time_utc: Int): Int;
+    fn append_outcome(borrow self, seg: var Bytes, actor_id: Int, subject_id: Int, intent_seq: Int, outcome: Int, time_utc: Int);
+    fn append_governance_write(borrow self, seg: var Bytes, actor_id: Int, subject_id: Int, reason: Int, time_utc: Int);
+    fn verify_tamper_free(borrow self, seg: borrow Bytes): Result[GdprError, Int];
+}

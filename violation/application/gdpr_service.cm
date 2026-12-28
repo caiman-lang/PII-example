@@ -1,0 +1,43 @@
+// Hexagonal Layer 4 (Application — CONTAINS INTENTIONAL PII VIOLATIONS).
+import domain.subject;
+import ports.outbound;
+
+struct OnboardCommand {
+    subject_id: Int,
+    email: Classified[Str],
+    iban: Classified[Str],
+    national_id: Classified[Str],
+    consent_bits: Int,
+}
+
+pub fn onboard_subject[V: SubjectVaultPort](vault: borrow V, cmd: OnboardCommand): V {
+    let rec = new_subject_record(cmd.subject_id, cmd.email, cmd.iban, cmd.national_id, cmd.consent_bits);
+    vault.store_subject(rec)
+}
+
+pub fn lookup_profile_with_accidental_pii_trace[V: SubjectVaultPort](
+    vault: borrow V,
+    subject_id: Int
+): Result[GdprError, MaskedSubjectView] {
+    let rec = vault.load_subject(subject_id)?;
+    let email_cls = subject_email_classified(rec);
+
+    // VIOLATION 1 (E0406): Developer accidentally writes a Classified[Str] email to structured trace `log(...)`
+    log(email_cls);
+
+    // VIOLATION 2 (E1401): Developer attempts implicit equality `==` on a Classified[Str] (unlisted equality oracle)
+    if email_cls == email_cls {
+        return Ok(project_masked_view(rec));
+    }
+    Ok(project_masked_view(rec))
+}
+
+pub fn execute_sepa_payout[V: SubjectVaultPort, G: SepaClearingPort](
+    vault: borrow V,
+    gateway: borrow G,
+    req: PayoutRequest
+): Result[GdprError, Int] {
+    let rec = vault.load_subject(req.subject_id)?;
+    let consent = verify_consent(rec)?;
+    gateway.transmit_sepa_transfer(rec, consent, req)
+}

@@ -1,0 +1,143 @@
+// Hexagonal Layer 4: Application Use Cases (orchestrates Domain + Ports only).
+import std.classified;
+import domain.subject;
+import ports.outbound;
+
+struct OnboardCommand {
+    subject_id: Int,
+    email: Classified[Str],
+    iban: Classified[Str],
+    national_id: Classified[Str],
+    consent_bits: Int,
+    time_utc: Int,
+}
+
+static REASON_ONBOARD: Int = 10;
+static REASON_SEPA_PAYOUT: Int = 20;
+static REASON_DSAR_EXPORT: Int = 30;
+static REASON_ART17_ERASURE: Int = 40;
+static KIND_EMAIL: Int = 2;
+
+pub fn onboard_subject[V: SubjectVaultPort, L: AuditLedgerPort](
+    vault: borrow V,
+    ledger: borrow L,
+    seg: var Bytes,
+    actor_id: Int,
+    cmd: OnboardCommand
+): V {
+    let rec = new_subject_record(cmd.subject_id, cmd.email, cmd.iban, cmd.national_id, cmd.consent_bits);
+    let next_vault = vault.store_subject(rec);
+    ledger.append_governance_write(seg, actor_id, cmd.subject_id, REASON_ONBOARD, cmd.time_utc);
+    next_vault
+}
+
+pub fn lookup_masked_profile[V: SubjectVaultPort](
+    vault: borrow V,
+    clearance: borrow RoleClearance,
+    subject_id: Int
+): Result[GdprError, MaskedSubjectView] {
+    if !clearance_allows(clearance, GdprPerm::ViewMasked) {
+        return Err(GdprError::AccessDenied);
+    }
+    match vault.load_subject(subject_id) {
+        Ok(rec) => Ok(project_masked_view(rec)),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn execute_sepa_payout[V: SubjectVaultPort, G: SepaClearingPort, L: AuditLedgerPort](
+    vault: borrow V,
+    gateway: borrow G,
+    ledger: borrow L,
+    seg: var Bytes,
+    clearance: borrow RoleClearance,
+    req: PayoutRequest,
+    audit_ch: Channel[RevealEntry]
+): Result[GdprError, PayoutSettlement] with Suspend {
+    if !clearance_allows(clearance, GdprPerm::ExecuteSepaPayout) {
+        return Err(GdprError::AccessDenied);
+    }
+    let rec = vault.load_subject(req.subject_id)?;
+    let consent = verify_consent(rec, ConsentScope::SepaPayout)?;
+    let actor = clearance_actor(clearance);
+    let intent_seq = ledger.append_intent(seg, actor, req.subject_id, REASON_SEPA_PAYOUT, req.time_utc);
+    match gateway.transmit_sepa_transfer(rec, consent, clearance, req, audit_ch) {
+        Ok(done) => {
+            ledger.append_outcome(seg, actor, req.subject_id, intent_seq, 1, req.time_utc + 1);
+            Ok(PayoutSettlement {
+                subject_id: done.subject_id,
+                cents: done.cents,
+                iban_masked: done.iban_masked,
+                iban_wire_len: done.iban_wire_len,
+                audit_intent_seq: intent_seq,
+            })
+        },
+        Err(err) => {
+            ledger.append_outcome(seg, actor, req.subject_id, intent_seq, 0, req.time_utc + 1);
+            Err(err)
+        },
+    }
+}
+
+pub fn export_dsar_art15[V: SubjectVaultPort, L: AuditLedgerPort](
+    vault: borrow V,
+    ledger: borrow L,
+    seg: var Bytes,
+    clearance: borrow RoleClearance,
+    subject_id: Int,
+    time_utc: Int,
+    audit_ch: Channel[RevealEntry]
+): Result[GdprError, DsarExport] with Suspend {
+    if !clearance_allows(clearance, GdprPerm::ExportDsar) {
+        return Err(GdprError::AccessDenied);
+    }
+    let rec = vault.load_subject(subject_id)?;
+    if subject_is_erased(rec) {
+        return Err(GdprError::SubjectErased);
+    }
+    let actor = clearance_actor(clearance);
+    let intent_seq = ledger.append_intent(seg, actor, subject_id, REASON_DSAR_EXPORT, time_utc);
+    let email_cls = subject_email_classified(rec);
+    match cls_reveal_str(email_cls, audit_ch, actor, KIND_EMAIL, subject_id, REASON_DSAR_EXPORT) {
+        Ok(plain_email) => {
+            ledger.append_outcome(seg, actor, subject_id, intent_seq, 1, time_utc + 1);
+            let verified_count = ledger.verify_tamper_free(seg)?;
+            let view = project_masked_view(rec);
+            Ok(DsarExport {
+                subject_id: subject_id,
+                email_verified_len: len(plain_email),
+                iban_masked: view.iban_masked,
+                audit_chain_entries: verified_count,
+            })
+        },
+        Err(_) => {
+            ledger.append_outcome(seg, actor, subject_id, intent_seq, 0, time_utc + 1);
+            Err(GdprError::AuditRefused)
+        },
+    }
+}
+
+pub fn forget_subject_art17[V: SubjectVaultPort, L: AuditLedgerPort](
+    vault: borrow V,
+    ledger: borrow L,
+    seg: var Bytes,
+    clearance: borrow RoleClearance,
+    subject_id: Int,
+    time_utc: Int
+): Result[GdprError, V] {
+    let current = vault.load_subject(subject_id)?;
+    let shredded = shred_subject_pii(current, clearance)?;
+    let updated = vault.store_subject(shredded);
+    ledger.append_governance_write(seg, clearance_actor(clearance), subject_id, REASON_ART17_ERASURE, time_utc);
+    Ok(updated)
+}
+
+pub fn confirm_erasure_receipt[V: SubjectVaultPort](
+    vault: borrow V,
+    clearance: borrow RoleClearance,
+    subject_id: Int,
+    time_utc: Int
+): Result[GdprError, ErasureReceipt] {
+    let current = vault.load_subject(subject_id)?;
+    mint_erasure_receipt(current, clearance, time_utc)
+}

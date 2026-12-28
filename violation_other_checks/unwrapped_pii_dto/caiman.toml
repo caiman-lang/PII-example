@@ -1,0 +1,3 @@
+package = "unwrapped_dto"
+layer = 4
+classified_fields = ["email", "iban"]

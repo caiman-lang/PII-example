@@ -1,0 +1,233 @@
+// Hexagonal Layer 6 (COMPLIANT — COMPILES & RUNS): Composition Root & Sanitized Compliance Tests.
+import std.classified;
+import domain.subject;
+import ports.outbound;
+import application.gdpr_service;
+import adapters.infra;
+
+fn reveal_audit_consumer(ch: Channel[RevealEntry], ack: Channel[Int], expected: Int) with Suspend {
+    var count = 0;
+    while count < expected {
+        let e = recv(ch);
+        print(
+            "[REVEAL-AUDIT]",
+            "principal=" + int_str(e.principal),
+            "kind=" + int_str(e.kind),
+            "subject=" + int_str(e.object),
+            "reason=" + int_str(e.reason)
+        );
+        count = count + 1;
+    }
+    discard send(ack, count);
+}
+
+fn step_onboard_and_support(
+    policy: borrow Bytes,
+    vault0: borrow InMemorySubjectVault,
+    ledger: borrow HashChainedAuditLedger,
+    seg: var Bytes
+): InMemorySubjectVault {
+    let cmd = OnboardCommand {
+        subject_id: 1001,
+        email: classify("alice.lindqvist@example.test"),
+        iban: classify("DE89370400440532013000"),
+        national_id: classify("SE-19900101-0001"),
+        consent_bits: scope_bit(ConsentScope::SepaPayout),
+        time_utc: 1735344000,
+    };
+    let vault1 = onboard_subject(vault0, ledger, seg, 500, cmd);
+    match authorize_actor(policy, 701, GdprRole::SupportAgent, GdprPerm::ViewMasked) {
+        Ok(grant) => match lookup_masked_profile(vault1, grant, 1001) {
+            Ok(v) => {
+                print("[1-ONBOARD]", "subject=" + int_str(v.subject_id), "email=" + v.email_masked, "iban=" + v.iban_masked, "nid=" + v.national_id_masked);
+                print("[2-SUPPORT-VIEW]", "subject=" + int_str(v.subject_id), "iban=" + v.iban_masked, "email=" + v.email_masked);
+            },
+            Err(_) => print("[2-SUPPORT-VIEW] unexpected error"),
+        },
+        Err(_) => print("[2-SUPPORT-VIEW] auth failed"),
+    }
+    match authorize_actor(policy, 701, GdprRole::SupportAgent, GdprPerm::ExecuteSepaPayout) {
+        Ok(_) => print("[2-RBAC] unexpected grant"),
+        Err(_) => print("[2-RBAC-BLOCKED] support agent actor=701 denied ExecuteSepaPayout"),
+    }
+    vault1
+}
+
+fn step_payout_and_fail_closed(
+    policy: borrow Bytes,
+    vault: borrow InMemorySubjectVault,
+    sepa: borrow SepaWireAdapter,
+    ledger: borrow HashChainedAuditLedger,
+    seg: var Bytes,
+    audit_ch: Channel[RevealEntry]
+) with Suspend {
+    match authorize_actor(policy, 801, GdprRole::PayoutEngine, GdprPerm::ExecuteSepaPayout) {
+        Ok(payout_grant) => {
+            let req = PayoutRequest { subject_id: 1001, cents: 245000, time_utc: 1735344010 };
+            match execute_sepa_payout(vault, sepa, ledger, seg, payout_grant, req, audit_ch) {
+                Ok(done) => print(
+                    "[3-SEPA-PAYOUT]",
+                    "subject=" + int_str(done.subject_id),
+                    "cents=" + int_str(done.cents),
+                    "iban=" + done.iban_masked,
+                    "wire_len=" + int_str(done.iban_wire_len),
+                    "intent_seq=" + int_str(done.audit_intent_seq)
+                ),
+                Err(_) => print("[3-SEPA-PAYOUT] unexpected error"),
+            }
+            let saturated_ch = channel(1, Fail);
+            let probe = classify("probe-fill-slot");
+            discard cls_reveal_str(probe, saturated_ch, 1, 1, 1, 1);
+            let req2 = PayoutRequest { subject_id: 1001, cents: 9900, time_utc: 1735344020 };
+            match execute_sepa_payout(vault, sepa, ledger, seg, payout_grant, req2, saturated_ch) {
+                Ok(_) => print("[4-FAIL-CLOSED] unexpected reveal"),
+                Err(_) => print("[4-FAIL-CLOSED] audit channel full -> reveal REFUSED, 0 PII bytes released"),
+            }
+        },
+        Err(_) => print("[3-SEPA-PAYOUT] auth failed"),
+    }
+}
+
+fn step_dsar_and_art17_erasure(
+    policy: borrow Bytes,
+    vault1: borrow InMemorySubjectVault,
+    sepa: borrow SepaWireAdapter,
+    ledger: borrow HashChainedAuditLedger,
+    seg: var Bytes,
+    audit_ch: Channel[RevealEntry]
+) with Suspend {
+    match authorize_actor(policy, 901, GdprRole::DataProtectionOfficer, GdprPerm::ExportDsar) {
+        Ok(dpo_dsar) => match export_dsar_art15(vault1, ledger, seg, dpo_dsar, 1001, 1735344030, audit_ch) {
+            Ok(dsar) => print(
+                "[5-DSAR-ART15]",
+                "subject=" + int_str(dsar.subject_id),
+                "email_len=" + int_str(dsar.email_verified_len),
+                "iban=" + dsar.iban_masked,
+                "verified_audit_entries=" + int_str(dsar.audit_chain_entries)
+            ),
+            Err(_) => print("[5-DSAR-ART15] unexpected error"),
+        },
+        Err(_) => print("[5-DSAR-ART15] auth failed"),
+    }
+    match authorize_actor(policy, 901, GdprRole::DataProtectionOfficer, GdprPerm::EraseArt17) {
+        Ok(dpo_erase) => match forget_subject_art17(vault1, ledger, seg, dpo_erase, 1001, 1735344040) {
+            Ok(vault2) => {
+                match confirm_erasure_receipt(vault2, dpo_erase, 1001, 1735344040) {
+                    Ok(receipt) => print("[6-ERASURE-ART17]", "erased_subject=" + int_str(receipt_subject_id(receipt))),
+                    Err(_) => print("[6-ERASURE-ART17] receipt failed"),
+                }
+                match authorize_actor(policy, 801, GdprRole::PayoutEngine, GdprPerm::ExecuteSepaPayout) {
+                    Ok(payout_grant) => {
+                        let req3 = PayoutRequest { subject_id: 1001, cents: 5000, time_utc: 1735344050 };
+                        match execute_sepa_payout(vault2, sepa, ledger, seg, payout_grant, req3, audit_ch) {
+                            Ok(_) => print("[7-POST-ERASURE] unexpected payout"),
+                            Err(_) => print("[7-POST-ERASURE] payout after Art. 17 erasure -> BLOCKED (SubjectErased)"),
+                        }
+                    },
+                    Err(_) => print("[7-POST-ERASURE] auth failed"),
+                }
+            },
+            Err(_) => print("[6-ERASURE-ART17] unexpected error"),
+        },
+        Err(_) => print("[6-ERASURE-ART17] auth failed"),
+    }
+}
+
+pub fn main() with Spawn, Suspend {
+    let policy = build_gdpr_policy();
+    let vault0 = new_in_memory_vault();
+    let sepa = new_sepa_wire_adapter();
+    let ledger = new_hash_chained_ledger();
+    var seg = new_ledger_buffer();
+
+    let audit_ch = channel(8, Block);
+    let audit_ack = channel(1, Block);
+    spawn reveal_audit_consumer(audit_ch, audit_ack, 2);
+
+    let vault1 = step_onboard_and_support(policy, vault0, ledger, seg);
+    step_payout_and_fail_closed(policy, vault1, sepa, ledger, seg, audit_ch);
+    step_dsar_and_art17_erasure(policy, vault1, sepa, ledger, seg, audit_ch);
+
+    let consumed = recv(audit_ack);
+    match ledger.verify_tamper_free(seg) {
+        Ok(entries) => print(
+            "[8-AUDIT-VERIFIED]",
+            "hash_chain=OK",
+            "entries=" + int_str(entries),
+            "bytes=" + int_str(ledger_byte_size(seg)),
+            "reveals_audited=" + int_str(consumed)
+        ),
+        Err(_) => print("[8-AUDIT-VERIFIED] chain failed"),
+    }
+}
+
+test "RBAC and separation of duties block unauthorized roles" {
+    let policy = build_gdpr_policy();
+    check authorize_actor(policy, 10, GdprRole::SupportAgent, GdprPerm::ExecuteSepaPayout) is Err(_);
+    check authorize_actor(policy, 10, GdprRole::SupportAgent, GdprPerm::EraseArt17) is Err(_);
+    check authorize_actor(policy, 20, GdprRole::DataProtectionOfficer, GdprPerm::ExecuteSepaPayout) is Err(_);
+    check authorize_actor(policy, 30, GdprRole::PayoutEngine, GdprPerm::EraseArt17) is Err(_);
+}
+
+test "fail-closed audit channel refuses IBAN reveal and records failed outcome" {
+    let policy = build_gdpr_policy();
+    let vault0 = new_in_memory_vault();
+    let sepa = new_sepa_wire_adapter();
+    let ledger = new_hash_chained_ledger();
+    var seg = new_ledger_buffer();
+    let vault1 = onboard_subject(vault0, ledger, seg, 1, OnboardCommand {
+        subject_id: 42,
+        email: classify("bob@example.test"),
+        iban: classify("FR7630006000011234567890189"),
+        national_id: classify("FR-424242"),
+        consent_bits: scope_bit(ConsentScope::SepaPayout),
+        time_utc: 100,
+    });
+    let full_ch = channel(1, Fail);
+    let filler = classify("occupy-slot");
+    discard cls_reveal_str(filler, full_ch, 1, 1, 1, 1);
+    let grant = authorize_actor(policy, 88, GdprRole::PayoutEngine, GdprPerm::ExecuteSepaPayout)?;
+    let res = execute_sepa_payout(vault1, sepa, ledger, seg, grant, PayoutRequest { subject_id: 42, cents: 1000, time_utc: 110 }, full_ch);
+    check res is Err(_);
+    check ledger.verify_tamper_free(seg)? == 3;
+}
+
+test "Art. 17 erasure shreds PII, blocks future processing, and keeps audit chain valid" {
+    let policy = build_gdpr_policy();
+    let vault0 = new_in_memory_vault();
+    let sepa = new_sepa_wire_adapter();
+    let ledger = new_hash_chained_ledger();
+    var seg = new_ledger_buffer();
+    let vault1 = onboard_subject(vault0, ledger, seg, 1, OnboardCommand {
+        subject_id: 77,
+        email: classify("carol@example.test"),
+        iban: classify("ES9121000418450200051332"),
+        national_id: classify("ES-777777"),
+        consent_bits: scope_bit(ConsentScope::SepaPayout),
+        time_utc: 200,
+    });
+    let dpo = authorize_actor(policy, 99, GdprRole::DataProtectionOfficer, GdprPerm::EraseArt17)?;
+    let vault2 = forget_subject_art17(vault1, ledger, seg, dpo, 77, 250)?;
+    let receipt = confirm_erasure_receipt(vault2, dpo, 77, 250)?;
+    check receipt_subject_id(receipt) == 77;
+
+    let viewer = authorize_actor(policy, 12, GdprRole::SupportAgent, GdprPerm::ViewMasked)?;
+    let masked = lookup_masked_profile(vault2, viewer, 77)?;
+    check masked.erased;
+    check masked.iban_masked == "<ERASED-ART17>";
+
+    let audit_ch = channel(4, Block);
+    let payer = authorize_actor(policy, 88, GdprRole::PayoutEngine, GdprPerm::ExecuteSepaPayout)?;
+    let post_erase = execute_sepa_payout(vault2, sepa, ledger, seg, payer, PayoutRequest { subject_id: 77, cents: 500, time_utc: 260 }, audit_ch);
+    check post_erase is Err(_);
+    check ledger.verify_tamper_free(seg)? == 2;
+}
+
+test "bit-flip tampering inside audit ledger is detected immediately" {
+    let ledger = new_hash_chained_ledger();
+    var seg = new_ledger_buffer();
+    ledger.append_governance_write(seg, 500, 1001, 10, 1735344000);
+    check ledger.verify_tamper_free(seg)? == 1;
+    tamper_ledger_byte_for_test(seg, 70);
+    check ledger.verify_tamper_free(seg) is Err(_);
+}

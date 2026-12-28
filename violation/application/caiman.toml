@@ -1,0 +1,11 @@
+package = "application"
+layer = 4
+depends = ["std", "domain", "ports"]
+shared = ["std", "domain", "ports"]
+classified_fields = ["email", "iban", "national_id"]
+exposes = [
+    "OnboardCommand",
+    "onboard_subject",
+    "lookup_profile_with_accidental_pii_trace",
+    "execute_sepa_payout"
+]

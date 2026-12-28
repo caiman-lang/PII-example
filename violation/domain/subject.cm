@@ -1,0 +1,60 @@
+// Hexagonal Layer 2 (Domain Core): identical PII rules to `compliant/domain/subject.cm`.
+import std.classified;
+
+enum ConsentScope { SepaPayout }
+enum GdprError { ConsentMissing, SubjectNotFound, AuditRefused }
+impl Error for GdprError { code: "E_GDPR", retryable: false, personal: false }
+
+struct SubjectRecord {
+    subject_id: Int,
+    email: Classified[Str],
+    iban: Classified[Str],
+    national_id: Classified[Str],
+    consent_bits: Int,
+}
+
+struct MaskedSubjectView {
+    subject_id: Int,
+    email_masked: Str,
+    iban_masked: Str,
+}
+
+struct ConsentProof { subject_id: Int, scope_mask: Int }
+struct RoleClearance { actor_id: Int }
+
+pub fn new_subject_record(
+    subject_id: Int,
+    email: Classified[Str],
+    iban: Classified[Str],
+    national_id: Classified[Str],
+    consent_bits: Int
+): SubjectRecord {
+    SubjectRecord {
+        subject_id: subject_id,
+        email: email,
+        iban: iban,
+        national_id: national_id,
+        consent_bits: consent_bits,
+    }
+}
+
+pub fn subject_id_of(s: borrow SubjectRecord): Int { s.subject_id }
+pub fn subject_iban_classified(s: borrow SubjectRecord): Classified[Str] { s.iban }
+pub fn subject_email_classified(s: borrow SubjectRecord): Classified[Str] { s.email }
+
+pub fn project_masked_view(s: borrow SubjectRecord): MaskedSubjectView {
+    let em = s.email;
+    let ib = s.iban;
+    MaskedSubjectView {
+        subject_id: s.subject_id,
+        email_masked: cls_mask_full(em),
+        iban_masked: cls_mask_last(ib, 4),
+    }
+}
+
+pub fn verify_consent(s: borrow SubjectRecord): Result[GdprError, ConsentProof] {
+    if s.consent_bits == 0 {
+        return Err(GdprError::ConsentMissing);
+    }
+    Ok(ConsentProof { subject_id: s.subject_id, scope_mask: 1 })
+}

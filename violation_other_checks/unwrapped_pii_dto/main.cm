@@ -1,0 +1,16 @@
+// Manifest schema violation (E1401): `email` and `iban` are listed in `classified_fields`,
+// but the developer declared `iban: Str` instead of `iban: Classified[Str]`.
+struct InboundWebhookDto {
+    subject_id: Int,
+    email: Classified[Str],
+    iban: Str,
+}
+
+pub fn main() {
+    let dto = InboundWebhookDto {
+        subject_id: 1001,
+        email: classify("alice@example.test"),
+        iban: "DE89370400440532013000",
+    };
+    print(dto.subject_id);
+}

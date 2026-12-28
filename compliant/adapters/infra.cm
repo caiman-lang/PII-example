@@ -1,0 +1,190 @@
+// Hexagonal Layer 5: Driven Infrastructure Adapters.
+import std.data;
+import std.classified;
+import std.audit;
+import domain.subject;
+import ports.outbound;
+
+struct InMemorySubjectVault {
+    slot0: Option[SubjectRecord],
+    slot1: Option[SubjectRecord],
+    slot2: Option[SubjectRecord],
+}
+
+pub fn new_in_memory_vault(): InMemorySubjectVault {
+    InMemorySubjectVault { slot0: None, slot1: None, slot2: None }
+}
+
+fn slot_matches(slot: Option[SubjectRecord], target: Int): Bool {
+    match slot {
+        Some(r) => subject_id_of(r) == target,
+        None => false,
+    }
+}
+
+impl SubjectVaultPort for InMemorySubjectVault {
+    fn store_subject(borrow self, rec: SubjectRecord): InMemorySubjectVault {
+        let target = subject_id_of(rec);
+        let s0 = self.slot0;
+        let s1 = self.slot1;
+        let s2 = self.slot2;
+        if slot_matches(s0, target) || s0 is None {
+            return InMemorySubjectVault { slot0: Some(rec), slot1: s1, slot2: s2 };
+        }
+        if slot_matches(s1, target) || s1 is None {
+            return InMemorySubjectVault { slot0: s0, slot1: Some(rec), slot2: s2 };
+        }
+        InMemorySubjectVault { slot0: s0, slot1: s1, slot2: Some(rec) }
+    }
+
+    fn load_subject(borrow self, subject_id: Int): Result[GdprError, SubjectRecord] {
+        let s0 = self.slot0;
+        let s1 = self.slot1;
+        let s2 = self.slot2;
+        if slot_matches(s0, subject_id) {
+            match s0 { Some(r) => { return Ok(r); }, None => {} }
+        }
+        if slot_matches(s1, subject_id) {
+            match s1 { Some(r) => { return Ok(r); }, None => {} }
+        }
+        if slot_matches(s2, subject_id) {
+            match s2 { Some(r) => { return Ok(r); }, None => {} }
+        }
+        Err(GdprError::SubjectNotFound)
+    }
+}
+
+struct SepaWireAdapter { clearing_node: Int }
+
+pub fn new_sepa_wire_adapter(): SepaWireAdapter { SepaWireAdapter { clearing_node: 1 } }
+
+// Single boundary adapter permitted to unwrap an IBAN, and ONLY via fail-closed `cls_reveal_str`.
+impl SepaClearingPort for SepaWireAdapter {
+    fn transmit_sepa_transfer(
+        borrow self,
+        rec: borrow SubjectRecord,
+        consent: borrow ConsentProof,
+        clearance: borrow RoleClearance,
+        req: PayoutRequest,
+        audit_ch: Channel[RevealEntry]
+    ): Result[GdprError, PayoutSettlement] with Suspend {
+        let sid = subject_id_of(rec);
+        if !consent_allows(consent, sid, ConsentScope::SepaPayout) {
+            return Err(GdprError::ConsentMissing);
+        }
+        if !clearance_allows(clearance, GdprPerm::ExecuteSepaPayout) {
+            return Err(GdprError::AccessDenied);
+        }
+        let iban_cls = subject_iban_classified(rec);
+        let actor = clearance_actor(clearance);
+        match cls_reveal_str(iban_cls, audit_ch, actor, 1, sid, 20) {
+            Ok(raw_iban) => {
+                let wire_len = len(raw_iban);
+                let masked = project_masked_view(rec);
+                Ok(PayoutSettlement {
+                    subject_id: sid,
+                    cents: req.cents,
+                    iban_masked: masked.iban_masked,
+                    iban_wire_len: wire_len,
+                    audit_intent_seq: self.clearing_node,
+                })
+            },
+            Err(_) => Err(GdprError::AuditRefused),
+        }
+    }
+}
+
+struct HashChainedAuditLedger { segment_no: Int }
+
+pub fn new_hash_chained_ledger(): HashChainedAuditLedger { HashChainedAuditLedger { segment_no: 1 } }
+
+pub fn new_ledger_buffer(): Bytes {
+    var seg = bytes_with_cap(4096);
+    bytes_push_be(seg, 8, 1);
+    bytes_push_be(seg, 8, 0);
+    let hdr = au_header_body(AU_ALGO_CRC32C, 1, 0, 1);
+    let framed = au_frame(hdr);
+    bytes_push_copy(seg, framed, 0, bytes_len(framed));
+    seg
+}
+
+pub fn ledger_byte_size(seg: borrow Bytes): Int { bytes_len(seg) - 16 }
+
+fn append_chained_entry(seg: var Bytes, e: AuEntry) {
+    let prev = bytes_get_be(seg, 8, 8);
+    let body = au_encode(e, bytes_new(0), prev);
+    let h = au_rec_hash(body, 0);
+    let framed = au_frame(body);
+    bytes_push_copy(seg, framed, 0, bytes_len(framed));
+    bytes_put_be(seg, 0, 8, e.seq + 1);
+    bytes_put_be(seg, 8, 8, h);
+}
+
+impl AuditLedgerPort for HashChainedAuditLedger {
+    fn append_intent(borrow self, seg: var Bytes, actor_id: Int, subject_id: Int, reason: Int, time_utc: Int): Int {
+        let seq = bytes_get_be(seg, 0, 8);
+        append_chained_entry(seg, AuEntry {
+            seq: seq,
+            time_utc: time_utc + self.segment_no - 1,
+            principal: actor_id,
+            action: AuAction::Intent,
+            object: subject_id,
+            link: 7,
+            outcome: 0,
+            reason: reason,
+            input_digest: 0,
+        });
+        seq
+    }
+
+    fn append_outcome(borrow self, seg: var Bytes, actor_id: Int, subject_id: Int, intent_seq: Int, outcome: Int, time_utc: Int) {
+        let seq = bytes_get_be(seg, 0, 8);
+        append_chained_entry(seg, AuEntry {
+            seq: seq,
+            time_utc: time_utc + self.segment_no - 1,
+            principal: actor_id,
+            action: AuAction::Outcome,
+            object: subject_id,
+            link: intent_seq,
+            outcome: outcome,
+            reason: 0,
+            input_digest: 0,
+        });
+    }
+
+    fn append_governance_write(borrow self, seg: var Bytes, actor_id: Int, subject_id: Int, reason: Int, time_utc: Int) {
+        let seq = bytes_get_be(seg, 0, 8);
+        append_chained_entry(seg, AuEntry {
+            seq: seq,
+            time_utc: time_utc + self.segment_no - 1,
+            principal: actor_id,
+            action: AuAction::Write,
+            object: subject_id,
+            link: 0,
+            outcome: 1,
+            reason: reason,
+            input_digest: 0,
+        });
+    }
+
+    fn verify_tamper_free(borrow self, seg: borrow Bytes): Result[GdprError, Int] {
+        if self.segment_no < 1 || bytes_len(seg) <= 16 {
+            return Err(GdprError::LedgerTampered);
+        }
+        let img = bd_sub(seg, 16, bytes_len(seg) - 16);
+        var st = au_vs_new(true);
+        var open_intents = au_open_new();
+        let rc = au_verify_image(st, open_intents, img, true);
+        let fin = au_finish(st);
+        if rc != AU_OK || fin != AU_OK || au_in_doubt(open_intents) != 0 {
+            return Err(GdprError::LedgerTampered);
+        }
+        Ok(au_entries(st))
+    }
+}
+
+pub fn tamper_ledger_byte_for_test(seg: var Bytes, offset_in_segment: Int) {
+    let at = 16 + offset_in_segment;
+    let cur = widen(bytes_get(seg, at));
+    bytes_put_be(seg, at, 1, cur ^ 1);
+}

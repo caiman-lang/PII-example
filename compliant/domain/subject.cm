@@ -1,0 +1,214 @@
+// Hexagonal Layer 2: Pure Domain Core (zero infrastructure imports, zero Disk/Net effects).
+// Enforces GDPR Art. 6 (lawful consent), Art. 15 (DSAR access), Art. 17 (erasure), and Art. 25 (data minimization).
+import std.classified;
+import std.acl;
+
+enum GdprRole { SupportAgent, PayoutEngine, DataProtectionOfficer }
+
+impl Role for GdprRole {
+    fn bit(self): Int {
+        match self {
+            GdprRole::SupportAgent => 0,
+            GdprRole::PayoutEngine => 1,
+            GdprRole::DataProtectionOfficer => 2,
+        }
+    }
+}
+
+enum GdprPerm { ViewMasked, ExecuteSepaPayout, ExportDsar, EraseArt17 }
+
+impl Permission for GdprPerm {
+    fn bit(self): Int {
+        match self {
+            GdprPerm::ViewMasked => 0,
+            GdprPerm::ExecuteSepaPayout => 1,
+            GdprPerm::ExportDsar => 2,
+            GdprPerm::EraseArt17 => 3,
+        }
+    }
+}
+
+enum ConsentScope { SepaPayout, FraudScreening }
+
+enum GdprError {
+    ConsentMissing,
+    AccessDenied,
+    SubjectNotFound,
+    SubjectErased,
+    AuditRefused,
+    LedgerTampered,
+}
+
+impl Error for GdprError { code: "E_GDPR", retryable: false, personal: false }
+
+// Aggregate root (`aggregates = ["SubjectRecord"]` in domain/caiman.toml -> opaque outside `domain`, E0706).
+// Manifest `classified_fields = ["email", "iban", "national_id"]` forces Classified[Str] at compile time (E1401).
+struct SubjectRecord {
+    subject_id: Int,
+    email: Classified[Str],
+    iban: Classified[Str],
+    national_id: Classified[Str],
+    consent_bits: Int,
+    erased: Bool,
+}
+
+// Read-model DTO containing ONLY irreversibly masked strings (GDPR Art. 25 data minimization).
+struct MaskedSubjectView {
+    subject_id: Int,
+    email_masked: Str,
+    iban_masked: Str,
+    national_id_masked: Str,
+    consent_bits: Int,
+    erased: Bool,
+}
+
+// Unforgeable compliance proof tokens (`opaque = [...]` -> E0706 if any external package writes a struct literal).
+struct ConsentProof { subject_id: Int, scope_mask: Int }
+struct RoleClearance { actor_id: Int, perm_code: Int, policy_digest: Int }
+struct ErasureReceipt { subject_id: Int, erased_at_utc: Int }
+
+pub fn scope_bit(scope: ConsentScope): Int {
+    match scope {
+        ConsentScope::SepaPayout => 1,
+        ConsentScope::FraudScreening => 2,
+    }
+}
+
+pub fn perm_bit(perm: GdprPerm): Int {
+    match perm {
+        GdprPerm::ViewMasked => 0,
+        GdprPerm::ExecuteSepaPayout => 1,
+        GdprPerm::ExportDsar => 2,
+        GdprPerm::EraseArt17 => 3,
+    }
+}
+
+fn role_mask(role: GdprRole): Int {
+    match role {
+        GdprRole::SupportAgent => 1,
+        GdprRole::PayoutEngine => 2,
+        GdprRole::DataProtectionOfficer => 4,
+    }
+}
+
+pub fn build_gdpr_policy(): Bytes {
+    var p = acl_policy_new();
+    discard acl_allow(p, GdprRole::SupportAgent, GdprPerm::ViewMasked);
+    discard acl_allow(p, GdprRole::PayoutEngine, GdprPerm::ViewMasked);
+    discard acl_allow(p, GdprRole::PayoutEngine, GdprPerm::ExecuteSepaPayout);
+    discard acl_allow(p, GdprRole::DataProtectionOfficer, GdprPerm::ViewMasked);
+    discard acl_allow(p, GdprRole::DataProtectionOfficer, GdprPerm::ExportDsar);
+    discard acl_allow(p, GdprRole::DataProtectionOfficer, GdprPerm::EraseArt17);
+    p
+}
+
+pub fn authorize_actor(policy: borrow Bytes, actor_id: Int, role: GdprRole, perm: GdprPerm): Result[GdprError, RoleClearance] {
+    var tab = acl_tab_new();
+    let key = bytes_from_str("actor-" + int_str(actor_id));
+    if !acl_tab_add(tab, key, actor_id, role_mask(role)) {
+        return Err(GdprError::AccessDenied);
+    }
+    match acl_tab_find(tab, key) {
+        Some(principal) => match acl_authorize(policy, principal, perm) {
+            Ok(_) => Ok(RoleClearance {
+                actor_id: actor_id,
+                perm_code: perm_bit(perm),
+                policy_digest: acl_policy_digest(policy),
+            }),
+            Err(_) => Err(GdprError::AccessDenied),
+        },
+        None => Err(GdprError::AccessDenied),
+    }
+}
+
+pub fn new_subject_record(
+    subject_id: Int,
+    email: Classified[Str],
+    iban: Classified[Str],
+    national_id: Classified[Str],
+    consent_bits: Int
+): SubjectRecord {
+    SubjectRecord {
+        subject_id: subject_id,
+        email: email,
+        iban: iban,
+        national_id: national_id,
+        consent_bits: consent_bits,
+        erased: false,
+    }
+}
+
+pub fn subject_id_of(s: borrow SubjectRecord): Int { s.subject_id }
+pub fn subject_is_erased(s: borrow SubjectRecord): Bool { s.erased }
+pub fn subject_iban_classified(s: borrow SubjectRecord): Classified[Str] { s.iban }
+pub fn subject_email_classified(s: borrow SubjectRecord): Classified[Str] { s.email }
+
+pub fn same_subject_iban(a: borrow SubjectRecord, b: borrow SubjectRecord): Bool {
+    let ia = a.iban;
+    let ib = b.iban;
+    cls_same_str(ia, ib)
+}
+
+pub fn project_masked_view(s: borrow SubjectRecord): MaskedSubjectView {
+    if s.erased {
+        return MaskedSubjectView {
+            subject_id: s.subject_id,
+            email_masked: "<ERASED-ART17>",
+            iban_masked: "<ERASED-ART17>",
+            national_id_masked: "<ERASED-ART17>",
+            consent_bits: 0,
+            erased: true,
+        };
+    }
+    let em = s.email;
+    let ib = s.iban;
+    let nid = s.national_id;
+    MaskedSubjectView {
+        subject_id: s.subject_id,
+        email_masked: cls_mask_full(em),
+        iban_masked: cls_mask_last(ib, 4),
+        national_id_masked: cls_mask_full(nid),
+        consent_bits: s.consent_bits,
+        erased: false,
+    }
+}
+
+pub fn verify_consent(s: borrow SubjectRecord, scope: ConsentScope): Result[GdprError, ConsentProof] {
+    if s.erased {
+        return Err(GdprError::SubjectErased);
+    }
+    let bit = scope_bit(scope);
+    if (s.consent_bits & bit) == 0 {
+        return Err(GdprError::ConsentMissing);
+    }
+    Ok(ConsentProof { subject_id: s.subject_id, scope_mask: bit })
+}
+
+pub fn clearance_actor(c: borrow RoleClearance): Int { c.actor_id }
+pub fn clearance_allows(c: borrow RoleClearance, perm: GdprPerm): Bool { c.perm_code == perm_bit(perm) }
+pub fn consent_allows(p: borrow ConsentProof, subject_id: Int, scope: ConsentScope): Bool {
+    p.subject_id == subject_id && p.scope_mask == scope_bit(scope)
+}
+
+pub fn shred_subject_pii(s: borrow SubjectRecord, clearance: borrow RoleClearance): Result[GdprError, SubjectRecord] {
+    if !clearance_allows(clearance, GdprPerm::EraseArt17) {
+        return Err(GdprError::AccessDenied);
+    }
+    Ok(SubjectRecord {
+        subject_id: s.subject_id,
+        email: classify(""),
+        iban: classify(""),
+        national_id: classify(""),
+        consent_bits: 0,
+        erased: true,
+    })
+}
+
+pub fn mint_erasure_receipt(s: borrow SubjectRecord, clearance: borrow RoleClearance, now_utc: Int): Result[GdprError, ErasureReceipt] {
+    if !s.erased || !clearance_allows(clearance, GdprPerm::EraseArt17) {
+        return Err(GdprError::AccessDenied);
+    }
+    Ok(ErasureReceipt { subject_id: s.subject_id, erased_at_utc: now_utc })
+}
+
+pub fn receipt_subject_id(r: borrow ErasureReceipt): Int { r.subject_id }

@@ -1,0 +1,8 @@
+// Aggregate / Opaque boundary violation (E0706): an external adapter attempts to forge
+// a GDPR `ConsentProof` struct literal without going through `domain.verify_consent(...)`.
+import compliant.domain.subject;
+
+pub fn main() {
+    let forged = ConsentProof { subject_id: 1001, scope_mask: 1 };
+    print("bypassed GDPR Art. 6 consent check");
+}
