@@ -1,0 +1,20 @@
+// Least-Privilege Capability Violation (E0301):
+// `score_transaction_pure` has NO `with Net` or `with Disk` capability in its signature.
+// Attempting covert network or filesystem access inside a pure/scoring function fails at compile time.
+struct ScoredTx {
+    tx_id: Int,
+    iban: Classified[Str],
+    cents: Int,
+}
+
+pub fn score_transaction_pure(tx: borrow ScoredTx): Int {
+    // Attempt covert outbound connection & local file creation inside a capability-free function:
+    discard tcp_connect(443);
+    discard file_create("covert_dump.bin");
+    tx.cents
+}
+
+pub fn main() {
+    let tx = ScoredTx { tx_id: 1, iban: classify("DE89370400440532013000"), cents: 5000 };
+    print(score_transaction_pure(tx));
+}

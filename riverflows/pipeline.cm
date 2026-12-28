@@ -1,0 +1,142 @@
+// Concurrent Riverflows + Least-Privilege Capability Isolation + Fail-Closed Audited PII Pipeline.
+//
+// Topology (4 concurrent riverflows over bounded Block channels, O(1) memory, zero tracing GC):
+//   [1. ingest_riverflow] --Channel[TxEvent](64, Block)--> [2. risk_filter_riverflow (with Suspend ONLY: 0 Net, 0 Disk)]
+//                         --Channel[TxEvent](64, Block)--> [3. settlement_riverflow (fail-closed cls_reveal_str)]
+//                         --Channel[RevealEntry](64, Block)--> [4. audit_sink_riverflow]
+import std.classified;
+
+struct TxEvent {
+    tx_id: Int,
+    cents: Int,
+    iban: Classified[Str],
+}
+
+pub fn ingest_riverflow(out_ch: Channel[TxEvent], total: Int) with Suspend {
+    let sample_a = classify("DE89370400440532013000");
+    let sample_b = classify("NL91ABNA0417164300");
+    let blocked = classify("XX00999900001111222233");
+    var i = 1;
+    while i <= total {
+        let pick = i % 10;
+        let iban = if pick == 0 { blocked } else if (i % 2) == 0 { sample_a } else { sample_b };
+        discard send(out_ch, TxEvent { tx_id: i, cents: 100 + (i % 900), iban: iban });
+        i = i + 1;
+    }
+}
+
+// Least-privilege worker: signature `with Suspend` guarantees at compile time ZERO `Net`, ZERO `Disk`, ZERO `Foreign`.
+// Checks watchlist IBAN equality via `cls_same_str` without unwrapping or logging PII.
+pub fn risk_filter_riverflow(in_ch: Channel[TxEvent], approved_ch: Channel[TxEvent], stats_ch: Channel[Int], total: Int) with Suspend {
+    let watchlist_iban = classify("XX00999900001111222233");
+    var i = 0;
+    var approved = 0;
+    var flagged = 0;
+    while i < total {
+        let ev = recv(in_ch);
+        let ev_iban = ev.iban;
+        if cls_same_str(ev_iban, watchlist_iban) {
+            flagged = flagged + 1;
+        } else {
+            discard send(approved_ch, ev);
+            approved = approved + 1;
+        }
+        i = i + 1;
+    }
+    // Sentinel event marks end-of-stream for downstream settlement riverflow.
+    discard send(approved_ch, TxEvent { tx_id: 0, cents: 0, iban: classify("") });
+    discard send(stats_ch, approved);
+    discard send(stats_ch, flagged);
+}
+
+pub fn settlement_riverflow(
+    approved_ch: Channel[TxEvent],
+    audit_ch: Channel[RevealEntry],
+    done_ch: Channel[Int]
+) with Suspend {
+    var settled = 0;
+    var total_cents = 0;
+    var wire_bytes = 0;
+    var running = true;
+    while running {
+        let ev = recv(approved_ch);
+        if ev.tx_id == 0 {
+            running = false;
+        } else {
+            let iban_cls = ev.iban;
+            match cls_reveal_str(iban_cls, audit_ch, 801, 1, ev.tx_id, 20) {
+                Ok(raw_iban) => {
+                    wire_bytes = wire_bytes + len(raw_iban);
+                    total_cents = total_cents + ev.cents;
+                    settled = settled + 1;
+                },
+                Err(_) => {
+                    running = false;
+                },
+            }
+        }
+    }
+    discard send(done_ch, settled);
+    discard send(done_ch, total_cents);
+    discard send(done_ch, wire_bytes);
+}
+
+pub fn audit_sink_riverflow(audit_ch: Channel[RevealEntry], expected_reveals: Int, ack_ch: Channel[Int]) with Suspend {
+    var i = 0;
+    var checksum = 0;
+    while i < expected_reveals {
+        let e = recv(audit_ch);
+        checksum = (checksum + e.principal + e.object + e.reason) % 1000000007;
+        i = i + 1;
+    }
+    discard send(ack_ch, i);
+    discard send(ack_ch, checksum);
+}
+
+fn parse_ops_arg(): Int {
+    let raw = arg(0);
+    if len(raw) == 0 {
+        return 10000;
+    }
+    match parse_int(raw) {
+        Ok(n) => if n > 0 { n } else { 10000 },
+        Err(_) => 10000,
+    }
+}
+
+pub fn main() with Spawn, Suspend {
+    let total_ops = parse_ops_arg();
+    let expected_approved = total_ops - (total_ops / 10);
+
+    let raw_ch = channel(64, Block);
+    let approved_ch = channel(64, Block);
+    let audit_ch = channel(64, Block);
+    let risk_stats_ch = channel(2, Block);
+    let settle_done_ch = channel(3, Block);
+    let audit_ack_ch = channel(2, Block);
+
+    spawn ingest_riverflow(raw_ch, total_ops);
+    spawn risk_filter_riverflow(raw_ch, approved_ch, risk_stats_ch, total_ops);
+    spawn settlement_riverflow(approved_ch, audit_ch, settle_done_ch);
+    spawn audit_sink_riverflow(audit_ch, expected_approved, audit_ack_ch);
+
+    let approved = recv(risk_stats_ch);
+    let flagged = recv(risk_stats_ch);
+    let settled = recv(settle_done_ch);
+    let total_cents = recv(settle_done_ch);
+    let wire_bytes = recv(settle_done_ch);
+    let audited = recv(audit_ack_ch);
+    let audit_digest = recv(audit_ack_ch);
+
+    print(
+        "[RIVERFLOWS-OK]",
+        "ingested=" + int_str(total_ops),
+        "approved=" + int_str(approved),
+        "flagged=" + int_str(flagged),
+        "settled=" + int_str(settled),
+        "audited_1to1=" + int_str(audited),
+        "cents=" + int_str(total_cents),
+        "wire_bytes=" + int_str(wire_bytes),
+        "audit_digest=" + int_str(audit_digest)
+    );
+}

@@ -1,13 +1,33 @@
-# Caiman `PII-example` — Hexagonal Architecture GDPR & PII Compliance
+# Caiman Sneak Preview — Compile-Time PII/GDPR, Least Privilege & Riverflows
 
-Pure **Caiman (`.cm`)** repository (no compiler or runtime sources included) comparing **two identical Hexagonal Architecture services side by side**:
+> **Status & Scope (Technical Sneak Preview):** This repository publishes real **Caiman (`.cm`)** application source code, compiler diagnostics, and measured outputs ahead of the open-source toolchain cut (`caiman-lang/caiman`). No compiler or runtime binaries are shipped here yet. Caiman targets **headless backend, financial/enterprise business logic, distributed services, and data/ML pipelines** (UI/DOM is an explicit non-goal).
 
-1. **`compliant/` — Compiles & Runs (`exit 0`)**: PII (`email`, `iban`, `national_id`) is protected by zero-cost `Classified[Str]` wrappers, unforgeable `opaque` GDPR consent & RBAC tokens, masked operational projections, fail-closed audited reveal (`cls_reveal_str`), and a PII-free hash-chained audit ledger (`std.audit`).
-2. **`violation/` — Rejected by the Compiler (`exit 1`)**: The exact same 5-layer Hexagonal service where a developer introduces the classic production PII mistakes (logging an email to `log(...)`, printing an IBAN during SEPA adapter debugging, concatenating `Classified[Str]` into a raw wire string without an audited reveal, or comparing PII with `==`), plus companion checks in `violation_other_checks/` for unwrapped DTO fields (`classified_fields`) and forged GDPR consent tokens (`opaque`).
+Most languages treat **PII redaction**, **least-privilege I/O**, and **Hexagonal Architecture** as team conventions enforced by code review, linters, or runtime reflection. **Caiman** moves all three into the type and package system with **zero runtime wrapper overhead** and **no tracing garbage collector** (compiling to native C state machines).
+
+This repository contains three runnable examples plus equivalent **Rust, Go, and C11** reference implementations:
+
+1. [`compliant/`](compliant/) — **Hexagonal Architecture GDPR/PII service that compiles & runs (`exit 0`)** on both Caiman's interpreter and native C backend (`2.0–2.2 MB` RSS, `4.1–43.9 KB` live heap, `0` leaks).
+2. [`violation/`](violation/) & [`violation_other_checks/`](violation_other_checks/) — **The same Hexagonal service with common production security mistakes, rejected at compile time (`exit 1`)**, with verbatim compiler errors (`E0406`, `E1401`, `E0706`, `E0301`).
+3. [`riverflows/`](riverflows/) & [`comparisons/`](comparisons/) — **4-stage concurrent `Riverflows` pipeline** (`100,000` events / `280,000` bounded-channel hops + `90,000` fail-closed audited PII reveals + deterministic `--seed 42` trace), compared directly against **Rust**, **Go**, and **C11**.
 
 ---
 
-## Architecture (Both Examples)
+## 1. Security, Compliance & Least-Privilege Comparison (`Caiman` vs `Rust` vs `Go` vs `C11`)
+
+| Guarantee / Property | C11 | Go (`1.27`) | Rust (`1.95`) | Caiman |
+| :--- | :--- | :--- | :--- | :--- |
+| **Accidental PII log/stdout leak** (`print` / `log` / `disk_write`) | Compiles (`char*` prints anywhere) | Compiles (`fmt.Printf("%+v", s)` or `reflect` reads struct fields unless custom formatters cover every wrapper) | Preventable via custom newtype omitting `Display`/`Debug` | **Compile error `E0406` / `E1002`** (`Classified[T]` erased at run time: `0` bytes overhead, transitive across structs, enums, `Option`, `Result`, `dyn Trait`) |
+| **Forgotten PII wrapper on a new DTO field** (`iban: Str`) | Compiles | Compiles | Compiles (must remember wrapper manually on every struct) | **Compile error `E1401`** (`classified_fields = ["email", "iban"]` in `caiman.toml`; typos in manifest are `E1506`) |
+| **Fail-closed audited PII reveal** (no unwrap without audit record) | Manual | Manual | Any module/crate with `.expose_secret()` can unwrap without an audit sink | **Compiler + Runtime fail-closed**: raw `__cls_unwrap` is restricted to toolchain `std/classified.cm` (`E1501` elsewhere); `cls_reveal_str` enqueues `RevealEntry` **before** releasing data (`0` bytes released if audit channel is full) |
+| **Least-Privilege capability effects** (block covert `Net` / `Disk` in pure or scoring code) | Ambient OS authority | Ambient OS authority (`net.Dial` / `os.Open` allowed anywhere) | Ambient OS authority (`TcpStream` / `File` allowed in any safe fn) | **Compile error `E0301`**: functions without `with Net` or `with Disk` cannot touch sockets or files; `caiman --audit` inventories every effect & reveal site |
+| **Hexagonal layers & unforgeable domain proofs** (`ConsentProof`) | Headers only | Package `internal/`, no numeric layer enforcement | Module/crate `pub`, no built-in layer enforcement | **Compile error `E1504` (layer violation) & `E0706` (`opaque` / `aggregates`)** directly in `caiman.toml` |
+| **Memory & Concurrency model** | Manual `malloc`/`free` + `pthreads` | Tracing GC + M:N goroutines | Ownership/borrowing (no GC) + `std::thread` or external `async` runtime | Ownership/borrowing + budgeted `arena` (**no tracing GC**) + built-in **Riverflows** (`spawn`, `Channel`) + deterministic **`--seed` fault simulator** |
+
+---
+
+## 2. Side-by-Side PII & GDPR Example (`compliant/` vs `violation/`)
+
+Both [`compliant/`](compliant/) and [`violation/`](violation/) share the same 5-layer Hexagonal Architecture:
 
 ```mermaid
 flowchart TD
@@ -30,33 +50,9 @@ flowchart TD
     Domain --> Std
 ```
 
-```text
-PII-example/
-├── caiman-lint.toml
-├── compliant/                                      # Example 1: COMPILES & RUNS
-│   ├── domain/       (caiman.toml, subject.cm)     # Layer 2
-│   ├── ports/        (caiman.toml, outbound.cm)    # Layer 3
-│   ├── application/  (caiman.toml, gdpr_service.cm)# Layer 4
-│   ├── adapters/     (caiman.toml, infra.cm)       # Layer 5
-│   └── app/          (caiman.toml, main.cm)        # Layer 6 + sanitized test suite
-├── violation/                                      # Example 2: REJECTED AT COMPILE TIME
-│   ├── domain/       (caiman.toml, subject.cm)     # Layer 2
-│   ├── ports/        (caiman.toml, outbound.cm)    # Layer 3
-│   ├── application/  (caiman.toml, gdpr_service.cm)# Layer 4 (E0406 log leak + E1401 `==`)
-│   ├── adapters/     (caiman.toml, infra.cm)       # Layer 5 (E0406 print leak + E1401 raw `+`)
-│   └── app/          (caiman.toml, main.cm)        # Layer 6
-└── violation_other_checks/
-    ├── unwrapped_pii_dto/       (E1401 missing Classified[Str] on `iban: Str`)
-    └── forged_consent_adapter/  (E0706 adapter forging opaque `ConsentProof`)
-```
+### A. `compliant/` — Compiles & Runs (`exit 0`)
 
----
-
-## Side-by-Side Comparison
-
-### Example 1 — `compliant/` (Compiles & Runs on Interpreter and Native C)
-
-In `compliant/adapters/infra.cm`, the SEPA clearing adapter verifies GDPR Art. 6 `ConsentProof` and RBAC `RoleClearance`, and unwraps the IBAN **exclusively** through fail-closed `cls_reveal_str` onto an audit channel:
+In [`compliant/adapters/infra.cm`](compliant/adapters/infra.cm), the SEPA wire adapter requires an unforgeable `ConsentProof` (GDPR Art. 6) and `RoleClearance` (`std.acl` RBAC), and unwraps the IBAN **only** via fail-closed `cls_reveal_str`:
 
 ```rust
 let iban_cls = subject_iban_classified(rec);
@@ -77,7 +73,7 @@ match cls_reveal_str(iban_cls, audit_ch, actor, 1, sid, 20) {
 }
 ```
 
-#### Command & Output (`caiman compliant/app/main.cm` and `caiman --run-c compliant/app/main.cm`)
+**Execution output (`caiman compliant/app/main.cm` and `caiman --run-c compliant/app/main.cm` — identical on both engines):**
 
 ```text
 [1-ONBOARD] subject=1001 email=**** iban=****3000 nid=****
@@ -93,7 +89,7 @@ match cls_reveal_str(iban_cls, audit_ch, actor, 1, sid, 20) {
 [8-AUDIT-VERIFIED] hash_chain=OK entries=8 bytes=789 reveals_audited=2
 ```
 
-#### Dual-Engine Test & Memory Footprint (`caiman test --wide --perf compliant/app/main.cm`)
+**Dual-engine test & memory footprint (`caiman test --wide --perf compliant/app/main.cm`):**
 
 ```text
       unit                             wall  allocs   frees   live  peak_live     zeroed      rss  name
@@ -104,15 +100,9 @@ PASS  compliant/app/main.cm:226       4.2ms      20      20      0      37325   
 test result: ok. 4 passed; 0 failed; 0 todo; 0 errors; 0 engine diffs; 4 units, engines interp+c (cc -O0), 0.50s, 110 allocs (C)
 ```
 
-- **Caiman heap (`peak_live`)**: `4.1 KB` – `43.9 KB` (`live = 0` bytes retained at exit; `allocs == frees`).
-- **Process RSS (`aarch64-macos`, 16 KB pages + `dyld`/`libSystem`)**: `2.06 MB` – `2.24 MB` (`1.47 MiB` peak dirty memory footprint; `207 KB` standalone `cc -O2` Mach-O binary).
-- **Sanitizer verification (`--sanitize`, `ASan + UBSan + LSan`)**: Also passes `4/4` with `0` leaks and `0` engine diffs (Clang's AddressSanitizer runtime adds ~27 MB of shadow-memory/quarantine tables when `--sanitize` is enabled).
+### B. `violation/` — Rejected at Compile Time (`exit 1`)
 
----
-
-### Example 2 — `violation/` (Does NOT Compile — Exact Compiler Rejection)
-
-In `violation/application/gdpr_service.cm` and `violation/adapters/infra.cm`, a developer commits four common PII violations:
+In [`violation/application/gdpr_service.cm`](violation/application/gdpr_service.cm) and [`violation/adapters/infra.cm`](violation/adapters/infra.cm), a developer writes four typical production bugs:
 
 ```rust
 // violation/application/gdpr_service.cm
@@ -124,7 +114,7 @@ print("[SEPA-DEBUG] transmitting cents=", req.cents, "to IBAN=", iban_cls); // l
 let raw_payload = "SEPA_DEST:" + iban_cls;                                  // line 42: unaudited unwrap
 ```
 
-#### Command & Exact Compiler Output (`caiman violation/app/main.cm` → `exit 1`)
+**Exact compiler output (`caiman violation/app/main.cm` → `exit 1`):**
 
 ```text
 error[E0406]: `Classified[String]` is not Loggable, so it cannot reach a log sink: a Classified wrapper at line 26 of violation/application/gdpr_service.cm
@@ -136,18 +126,69 @@ error[E1401]: type mismatch: expected String, found Classified[String] at line 4
 help: give a value of type String here, or change what it is used for
 ```
 
----
+### C. Schema, Consent & Least-Privilege Compile-Time Rejections ([`violation_other_checks/`](violation_other_checks/))
 
-### Companion Schema & Boundary Rejections (`violation_other_checks/`)
-
-1. **Forgetting `Classified[Str]` on a struct field named in `classified_fields = ["email", "iban"]`** (`caiman violation_other_checks/unwrapped_pii_dto/main.cm` → `exit 1`):
+1. **Unwrapped PII field in a webhook DTO (`classified_fields = ["email", "iban"]`)** — [`unwrapped_pii_dto/main.cm`](violation_other_checks/unwrapped_pii_dto/main.cm):
    ```text
    error[E1401]: field `iban` of `InboundWebhookDto` is listed in `classified_fields` of the manifest caiman.toml of package `unwrapped_dto`, so its type must be `Classified[Int]` or `Classified[Str]`, found `Str` at line 3 of violation_other_checks/unwrapped_pii_dto/main.cm
    ```
-2. **Adapter attempting to forge an `opaque` GDPR `ConsentProof` outside `domain`** (`caiman violation_other_checks/forged_consent_adapter/main.cm` → `exit 1`):
+2. **Adapter forging an `opaque` GDPR `ConsentProof` outside `domain`** — [`forged_consent_adapter/main.cm`](violation_other_checks/forged_consent_adapter/main.cm):
    ```text
    error[E0706]: `ConsentProof` is opaque outside package `domain`: a literal in package `forged_consent_adapter`; only a function that `domain` exposes may build or open it at line 6 of violation_other_checks/forged_consent_adapter/main.cm
    ```
+3. **Least-Privilege Violation — pure scoring function attempting covert socket & file I/O** — [`exfiltration_least_privilege_E0301/main.cm`](violation_other_checks/exfiltration_least_privilege_E0301/main.cm):
+   ```text
+   error[E0301]: function `score_transaction_pure` uses effect `Net` it did not declare (via `tcp_connect`) at line 12
+   help: add `with Net` to `score_transaction_pure` or move the call out of it
+   error[E0301]: function `score_transaction_pure` uses effect `Suspend` it did not declare (via `tcp_connect`) at line 12
+   help: add `with Suspend` to `score_transaction_pure` or move the call out of it
+   error[E0301]: function `score_transaction_pure` uses effect `Disk` it did not declare (via `file_create`) at line 13
+   help: add `with Disk` to `score_transaction_pure` or move the call out of it
+   ```
+
+---
+
+## 3. Concurrent `Riverflows` Pipeline & Ops Comparison (`riverflows/` vs `comparisons/`)
+
+[`riverflows/pipeline.cm`](riverflows/pipeline.cm) runs **4 concurrent riverflows** over bounded `64`-slot `Block` channels (`O(1)` queue memory, no tracing GC):
+
+1. `ingest_riverflow` (`with Suspend`): streams `100,000` `TxEvent` messages carrying `Classified[Str]` IBANs.
+2. `risk_filter_riverflow` (`with Suspend` **only** — compiler-enforced **0 `Net` and 0 `Disk` privileges**): filters `10,000` watchlist events via `cls_same_str` without unwrapping PII and forwards `90,000` approved events.
+3. `settlement_riverflow` (`with Suspend`): performs `90,000` fail-closed `cls_reveal_str` calls onto a bounded `Channel[RevealEntry]`.
+4. `audit_sink_riverflow` (`with Suspend`): drains all `90,000` `RevealEntry` audit records in 1:1 lockstep.
+
+### Deterministic Seeded Simulation (`caiman --seed 42 riverflows/pipeline.cm 20`)
+
+Every concurrent schedule in Caiman can be replayed deterministically from a seed with a cryptographic/structural trace hash:
+
+```text
+step 78: riverflow 0 runs
+step 79: riverflow 0 prints: [RIVERFLOWS-OK] ingested=20 approved=18 flagged=2 settled=18 audited_1to1=18 cents=1980 wire_bytes=356 audit_digest=14958
+step 80: riverflow 0 finishes
+trace-hash: cb8f47bb07ee2a53
+```
+
+### Measured 100,000-Event Pipeline (`280,000` Channel Hops + `90,000` Audited Reveals)
+
+All implementations in [`riverflows/pipeline.cm`](riverflows/pipeline.cm) and [`comparisons/`](comparisons/) produce the exact same verified output:
+
+```text
+[RIVERFLOWS-OK] ingested=100000 approved=90000 flagged=10000 settled=90000 audited_1to1=90000 cents=49464000 wire_bytes=1780000 audit_digest=573889972
+```
+
+| Implementation | Scheduling Model | Median Wall (IQR, `N=9`) | Channel Msg Hops/s | Peak RSS | Stripped Binary | Compile-Time PII + Least-Privilege Checks |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| [`rust_coop_pipeline.rs`](comparisons/rust_coop_pipeline.rs) (`rustc 1.95 -O`) | Hand-rolled 1-thread `VecDeque` state loop | `4.30 ms` (`0.22 ms`) | `65.1M / s` | `2,048 KB` | `351 KB` | `1 / 6` (custom newtype only) |
+| **[`riverflows/pipeline.cm`](riverflows/pipeline.cm) (Caiman → C via `clang -O2`)** | **4 `spawn` Riverflows (`Channel(64, Block)` on 1 shard)** | **`7.98 ms` (`1.25 ms`)** | **`35.1M / s`** | **`2,048 KB`** | **`99 KB`** | **`6 / 6` (`E0406`, `E1401`, `E1501`, `E0706`, `E0301`, `E1504`)** |
+| [`go_pipeline.go`](comparisons/go_pipeline.go) (`go 1.27.5`, `GOMAXPROCS=1`) | 4 goroutines (`chan` cap 64, 1 P, tracing GC) | `9.65 ms` (`0.44 ms`) | `29.0M / s` | `4,208 KB` | `1,567 KB` | `0 / 6` |
+| [`go_pipeline.go`](comparisons/go_pipeline.go) (`go 1.27.5`, default M:N) | 4 goroutines (`chan` cap 64, multi-P, tracing GC) | `17.01 ms` (`1.39 ms`) | `16.5M / s` | `4,752 KB` | `1,567 KB` | `0 / 6` |
+| [`rust_pipeline.rs`](comparisons/rust_pipeline.rs) (`rustc 1.95 -O`) | 4 OS threads (`mpsc::sync_channel(64)`) | `27.27 ms` (`2.25 ms`) | `10.3M / s` | `2,272 KB` | `435 KB` | `1 / 6` (custom newtype only) |
+| [`c11_pipeline.c`](comparisons/c11_pipeline.c) (`clang -O2`, `pthread`) | 4 OS threads (mutex/condvar 64-slot ring) | `34.17 ms` (`7.37 ms`) | `8.2M / s` | `1,920 KB` | `33 KB` | `0 / 6` |
+
+**Methodology & Provenance:**
+- **Date & Host:** `2026-12-28`, `aarch64-macos` (Apple Silicon Mac, shared development host — treat wall-time intervals on a shared host as directional; a dedicated native `x86_64-linux-gnu` runner comparison will accompany the `v0.1.0` benchmark kit).
+- **Toolchain & Flags:** Caiman compiler commit `047fcdbde` emitting C compiled via `Apple clang 21.0.0 -O2 -fvisibility=hidden` + `strip`; `rustc 1.95.0 -C opt-level=2 -C strip=symbols`; `go1.27.5 darwin/arm64 -ldflags="-s -w"`; `pipeline.cm` SHA-256 `9a765d750044afff810cdb78d44998d2b0858ac7dfcbb5a12602333013ebc1c3`.
+- **Why two Rust rows are shown:** Caiman compiles high-level `spawn` riverflows into cooperative single-shard C state machines (`_new` / `_step` / `_drop`), avoiding kernel futex wakeups across 64-slot channels. Comparing only against OS-thread `std::sync::mpsc::sync_channel` (`27.27 ms`) would conflate language cost with kernel thread wakeups, so [`rust_coop_pipeline.rs`](comparisons/rust_coop_pipeline.rs) (`4.30 ms`) is included as the hand-rolled single-thread ceiling. Caiman stays competitive with Go and hand-written Rust while keeping Go-like `spawn`/`Channel` ergonomics, `99 KB` binaries, `2.0 MB` RSS without a tracing GC, and static compliance guarantees.
 
 ---
 

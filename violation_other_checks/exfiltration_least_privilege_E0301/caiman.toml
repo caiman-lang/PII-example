@@ -1,0 +1,4 @@
+package = "least_privilege_violation"
+layer = 4
+classified_fields = ["iban"]
+exposes = ["ScoredTx", "score_transaction_pure", "main"]

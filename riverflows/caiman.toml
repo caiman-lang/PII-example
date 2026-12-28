@@ -1,0 +1,6 @@
+package = "riverflows_ops"
+layer = 2
+depends = ["std"]
+shared = ["std"]
+classified_fields = ["iban"]
+exposes = ["main"]
