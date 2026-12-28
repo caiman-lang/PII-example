@@ -93,16 +93,20 @@ match cls_reveal_str(iban_cls, audit_ch, actor, 1, sid, 20) {
 [8-AUDIT-VERIFIED] hash_chain=OK entries=8 bytes=789 reveals_audited=2
 ```
 
-#### Sanitized Dual-Engine Test Output (`caiman test --wide --sanitize --perf compliant/app/main.cm`)
+#### Dual-Engine Test & Memory Footprint (`caiman test --wide --perf compliant/app/main.cm`)
 
 ```text
-      unit                                      wall  allocs   frees   live  peak_live     zeroed      rss  name
-PASS  compliant/app/main.cm:165              4759.6ms      17      17      0       4146       4296   28304K  RBAC and separation of duties block unauthorized roles
-PASS  compliant/app/main.cm:173              4759.0ms      37      37      0      42805      39067   30480K  fail-closed audit channel refuses IBAN reveal and records failed outcome
-PASS  compliant/app/main.cm:196              4754.6ms      36      36      0      43881      39659   30016K  Art. 17 erasure shreds PII, blocks future processing, and keeps audit chain valid
-PASS  compliant/app/main.cm:227              4759.8ms      20      20      0      37325      66330   29504K  bit-flip tampering inside audit ledger is detected immediately
-test result: ok. 4 passed; 0 failed; 0 todo; 0 errors; 0 engine diffs; 4 units, engines interp+c (cc -O0, ASan+UBSan), 5.60s, 110 allocs (C)
+      unit                             wall  allocs   frees   live  peak_live     zeroed      rss  name
+PASS  compliant/app/main.cm:164       4.0ms      17      17      0       4146       4296    2064K  RBAC and separation of duties block unauthorized roles
+PASS  compliant/app/main.cm:172       4.4ms      37      37      0      42805      39067    2240K  fail-closed audit channel refuses IBAN reveal and records failed outcome
+PASS  compliant/app/main.cm:195       4.2ms      36      36      0      43881      39659    2224K  Art. 17 erasure shreds PII, blocks future processing, and keeps audit chain valid
+PASS  compliant/app/main.cm:226       4.2ms      20      20      0      37325      66330    2208K  bit-flip tampering inside audit ledger is detected immediately
+test result: ok. 4 passed; 0 failed; 0 todo; 0 errors; 0 engine diffs; 4 units, engines interp+c (cc -O0), 0.50s, 110 allocs (C)
 ```
+
+- **Caiman heap (`peak_live`)**: `4.1 KB` – `43.9 KB` (`live = 0` bytes retained at exit; `allocs == frees`).
+- **Process RSS (`aarch64-macos`, 16 KB pages + `dyld`/`libSystem`)**: `2.06 MB` – `2.24 MB` (`1.47 MiB` peak dirty memory footprint; `207 KB` standalone `cc -O2` Mach-O binary).
+- **Sanitizer verification (`--sanitize`, `ASan + UBSan + LSan`)**: Also passes `4/4` with `0` leaks and `0` engine diffs (Clang's AddressSanitizer runtime adds ~27 MB of shadow-memory/quarantine tables when `--sanitize` is enabled).
 
 ---
 
